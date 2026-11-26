@@ -269,6 +269,10 @@ public class JavaCodeValidationService {
             return ValidationResult.notChecked("Plain explanatory text (syntax parsing not applicable)");
         }
 
+        if (isAnnotationOnlyFragment(cleaned)) {
+            return ValidationResult.notChecked("Annotation-only Java fragment without an associated declaration (syntax parsing not applicable)");
+        }
+
         JavaParser parser = createParser();
 
         try {
@@ -367,6 +371,149 @@ public class JavaCodeValidationService {
         return hasBalancedParens(body) && (body.contains(".") || body.contains("->") || body.contains("::")
                 || body.contains("(") || body.contains("[") || body.contains("?")
                 || Pattern.compile("[+\\-*/%&|^!<>=]{1,2}").matcher(body).find());
+    }
+
+    public boolean isAnnotationOnlyFragment(String code) {
+        if (code == null || code.isBlank()) {
+            return false;
+        }
+        int len = code.length();
+        int i = 0;
+        int annotationCount = 0;
+
+        while (i < len) {
+            while (i < len && Character.isWhitespace(code.charAt(i))) {
+                i++;
+            }
+            if (i >= len) {
+                break;
+            }
+
+            // Skip line comments
+            if (i + 1 < len && code.charAt(i) == '/' && code.charAt(i + 1) == '/') {
+                i += 2;
+                while (i < len && code.charAt(i) != '\n' && code.charAt(i) != '\r') {
+                    i++;
+                }
+                continue;
+            }
+
+            // Skip block comments
+            if (i + 1 < len && code.charAt(i) == '/' && code.charAt(i + 1) == '*') {
+                int close = code.indexOf("*/", i + 2);
+                if (close == -1) {
+                    return false;
+                }
+                i = close + 2;
+                continue;
+            }
+
+            // Every non-comment token sequence must be an annotation starting with '@'
+            if (code.charAt(i) != '@') {
+                return false;
+            }
+            i++;
+            while (i < len && Character.isWhitespace(code.charAt(i))) {
+                i++;
+            }
+            if (i >= len || !Character.isJavaIdentifierStart(code.charAt(i))) {
+                return false;
+            }
+            while (i < len && Character.isJavaIdentifierPart(code.charAt(i))) {
+                i++;
+            }
+            while (i < len && code.charAt(i) == '.') {
+                i++;
+                if (i >= len || !Character.isJavaIdentifierStart(code.charAt(i))) {
+                    return false;
+                }
+                while (i < len && Character.isJavaIdentifierPart(code.charAt(i))) {
+                    i++;
+                }
+            }
+
+            int afterNameIdx = i;
+            while (afterNameIdx < len && Character.isWhitespace(code.charAt(afterNameIdx))) {
+                afterNameIdx++;
+            }
+
+            if (afterNameIdx < len && code.charAt(afterNameIdx) == '(') {
+                int depth = 1;
+                int j = afterNameIdx + 1;
+                while (j < len && depth > 0) {
+                    char c = code.charAt(j);
+                    if (c == '"') {
+                        if (j + 2 < len && code.charAt(j + 1) == '"' && code.charAt(j + 2) == '"') {
+                            int tbClose = code.indexOf("\"\"\"", j + 3);
+                            if (tbClose == -1) {
+                                return false;
+                            }
+                            j = tbClose + 3;
+                            continue;
+                        }
+                        j++;
+                        while (j < len) {
+                            char sc = code.charAt(j);
+                            if (sc == '\\') {
+                                j += 2;
+                                continue;
+                            }
+                            if (sc == '"') {
+                                j++;
+                                break;
+                            }
+                            j++;
+                        }
+                        continue;
+                    }
+                    if (c == '\'') {
+                        j++;
+                        while (j < len) {
+                            char cc = code.charAt(j);
+                            if (cc == '\\') {
+                                j += 2;
+                                continue;
+                            }
+                            if (cc == '\'') {
+                                j++;
+                                break;
+                            }
+                            j++;
+                        }
+                        continue;
+                    }
+                    if (j + 1 < len && c == '/' && code.charAt(j + 1) == '/') {
+                        j += 2;
+                        while (j < len && code.charAt(j) != '\n' && code.charAt(j) != '\r') {
+                            j++;
+                        }
+                        continue;
+                    }
+                    if (j + 1 < len && c == '/' && code.charAt(j + 1) == '*') {
+                        int close = code.indexOf("*/", j + 2);
+                        if (close == -1) {
+                            return false;
+                        }
+                        j = close + 2;
+                        continue;
+                    }
+                    if (c == '(') {
+                        depth++;
+                    } else if (c == ')') {
+                        depth--;
+                    }
+                    j++;
+                }
+                if (depth != 0) {
+                    return false;
+                }
+                i = j;
+            }
+
+            annotationCount++;
+        }
+
+        return annotationCount > 0;
     }
 
     public boolean isIncompleteOrAmbiguousFragment(String code) {

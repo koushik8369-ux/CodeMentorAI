@@ -1669,4 +1669,156 @@ public class AiMentorTests {
                 "Response must contain strictly the 5 canonical numbered top-level sections and zero extra numbered sections"
         );
     }
+
+    // =========================================================================
+    // ANNOTATION-ONLY FRAGMENT REGRESSION SUITE
+    // =========================================================================
+
+    @Test
+    @DisplayName("Annotation-only fragments (single, multiple, with arguments, with comments) return NOT_CHECKED; annotated complete declarations return VALID; malformed annotated class returns INVALID")
+    void regression_AnnotationOnlyFragmentsAndAnnotatedDeclarations() {
+        // 1. Single annotations -> NOT_CHECKED
+        for (String ann : List.of(
+                "@Service",
+                "@Repository",
+                "@Component",
+                "@RestController",
+                "@Configuration",
+                "@SpringBootTest",
+                "@Autowired",
+                "@Override"
+        )) {
+            com.codementor.api.service.JavaCodeValidationService.ValidationResult res =
+                    javaCodeValidationService.validateJavaSnippet(ann);
+            org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED", res.getStatus(),
+                    "Single annotation fragment must be NOT_CHECKED: " + ann);
+            org.junit.jupiter.api.Assertions.assertFalse(res.isValid());
+        }
+
+        // 2. Multiple annotations -> NOT_CHECKED
+        String multipleAnnotations = "@RestController\n@Configuration\n@SpringBootTest\n@Autowired";
+        org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED",
+                javaCodeValidationService.validateJavaSnippet(multipleAnnotations).getStatus());
+
+        // 3. Annotations with arguments (including URLs, arrays, enums, nested params) -> NOT_CHECKED
+        String annotationsWithArgs = "@RequestMapping(\"/api/users\")\n"
+                + "@ResponseStatus(HttpStatus.NOT_FOUND)\n"
+                + "@Autowired";
+        org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED",
+                javaCodeValidationService.validateJavaSnippet(annotationsWithArgs).getStatus());
+
+        String complexArgAnnotation = "@GetMapping(value = \"http://localhost:8080/api/users\", produces = \"application/json\")\n"
+                + "@SuppressWarnings({\"unchecked\", \"rawtypes\"})";
+        org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED",
+                javaCodeValidationService.validateJavaSnippet(complexArgAnnotation).getStatus());
+
+        // 4. Annotation-only block with comments -> NOT_CHECKED
+        String annotatedWithComments = "// Marks bean as a Spring service component\n"
+                + "@Service\n"
+                + "/* Expose endpoints under /api/users */\n"
+                + "@RequestMapping(\"/api/users\")";
+        org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED",
+                javaCodeValidationService.validateJavaSnippet(annotatedWithComments).getStatus());
+
+        // 5. Annotation followed by a complete class -> VALID
+        String annotatedClass = "@Service\n"
+                + "public class UserService {\n"
+                + "}";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(annotatedClass).getStatus());
+
+        // 6. Annotation followed by a complete method -> VALID
+        String annotatedMethod = "@GetMapping(\"/api/users\")\n"
+                + "public List<String> listUsers() {\n"
+                + "    return List.of(\"Alice\", \"Bob\");\n"
+                + "}";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(annotatedMethod).getStatus());
+
+        // 7. Malformed annotated class -> INVALID
+        String malformedAnnotatedClass = "@Service\n"
+                + "public class BrokenUserService {\n"
+                + "    private final UserRepository repo = ;\n"
+                + "}";
+        org.junit.jupiter.api.Assertions.assertEquals("INVALID",
+                javaCodeValidationService.validateJavaSnippet(malformedAnnotatedClass).getStatus());
+    }
+
+    @Test
+    @DisplayName("Annotation-only fragments in AI Mentor responses are marked NOT_CHECKED and NEVER trigger automatic syntax repair")
+    void regression_AnnotationOnlyFragmentsNeverTriggerAutoRepair() {
+        String mentorMarkdown = "### 1. Understand & Clarify\n"
+                + "Understanding Spring stereotype and web annotations.\n\n"
+                + "### 2. Explain the Concept\n"
+                + "Common annotations:\n\n"
+                + "```java\n"
+                + "@Service\n"
+                + "```\n\n"
+                + "```java\n"
+                + "@RequestMapping(\"/api/users\")\n"
+                + "@ResponseStatus(HttpStatus.NOT_FOUND)\n"
+                + "@Autowired\n"
+                + "```\n\n"
+                + "```java\n"
+                + "// Qualifier annotation note\n"
+                + "@Component\n"
+                + "@Override\n"
+                + "```\n\n"
+                + "### 3. Practical Code Example\n"
+                + "```java\n"
+                + "@Service\n"
+                + "public class UserService {\n"
+                + "}\n"
+                + "```\n\n"
+                + "### 4. Step-by-Step Code Walkthrough\n"
+                + "1. `@Service` registers `UserService` as a Spring bean.\n\n"
+                + "### 5. Cheat Sheet\n"
+                + "- Use `@Service` for business logic components.";
+
+        int[] repairCalls = new int[]{0};
+        com.codementor.api.config.OpenRouterConfig mockConfig = new com.codementor.api.config.OpenRouterConfig() {
+            @Override
+            public boolean isApiKeyConfigured() {
+                return true;
+            }
+        };
+        com.codementor.api.service.AiMentorService spyService = new com.codementor.api.service.AiMentorService(
+                mockConfig, javaCodeValidationService
+        ) {
+            @Override
+            public String callOpenRouterApi(AiMentorRequest request, String model, String lang, String context) {
+                return mentorMarkdown;
+            }
+
+            @Override
+            public String requestSyntaxCorrection(String model, String brokenCode, String errorMessage) {
+                repairCalls[0]++;
+                return "public class UnexpectedRepair {}";
+            }
+        };
+
+        com.codementor.api.dto.AiMentorResponse response = spyService.chatWithMentor(
+                new AiMentorRequest("Explain Spring annotations", List.of(), "Java", "Spring Boot")
+        );
+
+        org.junit.jupiter.api.Assertions.assertEquals(0, repairCalls[0],
+                "Annotation-only fragments must NEVER trigger auto-repair");
+        assertStrictlyFiveCanonicalSections(response.getAiResponse());
+        org.junit.jupiter.api.Assertions.assertEquals("VALID", response.getValidationStatus());
+        org.junit.jupiter.api.Assertions.assertTrue(
+                response.getValidationSummary().toLowerCase().contains("not compiled or executed")
+        );
+        org.junit.jupiter.api.Assertions.assertEquals(4, response.getValidationDetails().size());
+
+        for (int i = 0; i < 3; i++) {
+            com.codementor.api.dto.JavaCodeBlockValidation detail = response.getValidationDetails().get(i);
+            org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED", detail.getStatus());
+            org.junit.jupiter.api.Assertions.assertFalse(detail.isCorrected());
+            org.junit.jupiter.api.Assertions.assertNull(detail.getErrorMessage());
+        }
+
+        com.codementor.api.dto.JavaCodeBlockValidation classDetail = response.getValidationDetails().get(3);
+        org.junit.jupiter.api.Assertions.assertEquals("VALID", classDetail.getStatus());
+        org.junit.jupiter.api.Assertions.assertFalse(classDetail.isCorrected());
+    }
 }
