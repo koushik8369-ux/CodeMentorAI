@@ -1821,4 +1821,165 @@ public class AiMentorTests {
         org.junit.jupiter.api.Assertions.assertEquals("VALID", classDetail.getStatus());
         org.junit.jupiter.api.Assertions.assertFalse(classDetail.isCorrected());
     }
+
+    // =========================================================================
+    // STRING-AWARE COMMENT STRIPPING & ANNOTATED FIELD REGRESSION SUITE
+    // =========================================================================
+
+    @Test
+    @DisplayName("String-aware comment stripping: URLs (http/https), escaped quotes, char literals, text blocks, and comments validate accurately")
+    void regression_StringAwareCommentStrippingForLiteralsAndComments() {
+        // 1. URL string literals containing http:// and https:// -> VALID
+        String httpUrlField = "String url = \"http://localhost:8080/api\";";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(httpUrlField).getStatus());
+
+        String httpsCallStmt = "client.get(\"https://api.example.com/v1/users?active=true\");";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(httpsCallStmt).getStatus());
+
+        // Untagged block with URL literal in Java conversation must still be recognized as Java and VALID
+        org.junit.jupiter.api.Assertions.assertTrue(
+                javaCodeValidationService.isJavaBlock("", "Java", httpUrlField));
+
+        // 2. Escaped quotes and comment-like text inside strings -> VALID
+        String escapedQuotes = "String msg = \"Say \\\"http://localhost:8080\\\" // keep /* inside */\";";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(escapedQuotes).getStatus());
+
+        String escapedBackslashBeforeQuote = "String path = \"C:\\\\temp\\\\\"; // trailing real comment";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(escapedBackslashBeforeQuote).getStatus());
+
+        // 3. Single-line and multiline comments -> comment-only is NOT_CHECKED; code with comments is VALID
+        String commentOnlyMulti = "// Single line comment\n/* Multi-line\n * comment block */";
+        org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED",
+                javaCodeValidationService.validateJavaSnippet(commentOnlyMulti).getStatus());
+
+        String codeWithComments = "/* Leading comment */\nString endpoint = \"https://codementor.ai/api\"; // inline comment";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(codeWithComments).getStatus());
+
+        // 4. Character literals containing quotes and slashes -> VALID
+        String charLiterals = "char slash = '/';\nchar dblQuote = '\"';\nchar singleQuote = '\\''; // char comment";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(charLiterals).getStatus());
+
+        // 5. Java text blocks containing //, /* ... */, and ... -> VALID
+        String textBlockWithCommentSyntax = "String payload = \"\"\"\n"
+                + "    {\n"
+                + "      \"endpoint\": \"https://localhost:8080/api\",\n"
+                + "      \"note\": \"// not a comment /* also not a comment */ ...\"\n"
+                + "    }\n"
+                + "    \"\"\";";
+        org.junit.jupiter.api.Assertions.assertEquals("VALID",
+                javaCodeValidationService.validateJavaSnippet(textBlockWithCommentSyntax).getStatus());
+    }
+
+    @Test
+    @DisplayName("Annotated fields: incomplete fields return NOT_CHECKED (no auto-repair), complete fields return VALID, malformed fields return INVALID")
+    void regression_IncompleteCompleteAndMalformedAnnotatedFields() {
+        // 1. Incomplete annotated fields (no trailing semicolon) -> NOT_CHECKED
+        for (String incompleteField : List.of(
+                "@NotBlank\nprivate String email",
+                "@NotNull private Long id",
+                "@Size(min = 2) private String name",
+                "@Pattern(regexp = \"https://.*\")\nprivate String websiteUrl",
+                "// Required user email\n@NotBlank\nprivate String contactEmail // trailing comment"
+        )) {
+            com.codementor.api.service.JavaCodeValidationService.ValidationResult res =
+                    javaCodeValidationService.validateJavaSnippet(incompleteField);
+            org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED", res.getStatus(),
+                    "Incomplete annotated field must be NOT_CHECKED: " + incompleteField);
+            org.junit.jupiter.api.Assertions.assertFalse(res.isValid());
+        }
+
+        // 2. Complete annotated fields (with semicolon) -> VALID
+        for (String completeField : List.of(
+                "@NotBlank\nprivate String email;",
+                "@NotNull private Long id;",
+                "@Size(min = 2) private String name;",
+                "@Value(\"http://localhost:8080/api\")\nprivate String baseUrl;"
+        )) {
+            com.codementor.api.service.JavaCodeValidationService.ValidationResult res =
+                    javaCodeValidationService.validateJavaSnippet(completeField);
+            org.junit.jupiter.api.Assertions.assertEquals("VALID", res.getStatus(),
+                    "Complete annotated field must be VALID: " + completeField);
+            org.junit.jupiter.api.Assertions.assertTrue(res.isValid());
+        }
+
+        // 3. Malformed annotated fields -> INVALID
+        for (String malformedField : List.of(
+                "@NotBlank\nprivate String email = ;",
+                "@NotBlank\nprivate String;",
+                "@Size(min = )\nprivate String name",
+                "@NotBlank\nprivate int 123invalid"
+        )) {
+            com.codementor.api.service.JavaCodeValidationService.ValidationResult res =
+                    javaCodeValidationService.validateJavaSnippet(malformedField);
+            org.junit.jupiter.api.Assertions.assertEquals("INVALID", res.getStatus(),
+                    "Malformed annotated field must remain INVALID: " + malformedField);
+            org.junit.jupiter.api.Assertions.assertFalse(res.isValid());
+        }
+
+        // 4. End-to-end check: incomplete annotated fields + URL literal in AI Mentor response never trigger auto-repair
+        String markdown = "### 1. Understand & Clarify\n"
+                + "Validating DTO fields and URL constants.\n\n"
+                + "### 2. Explain the Concept\n"
+                + "Field snippet:\n\n"
+                + "```java\n"
+                + "@NotBlank\n"
+                + "private String email\n"
+                + "```\n\n"
+                + "```java\n"
+                + "@NotNull private Long id\n"
+                + "```\n\n"
+                + "### 3. Practical Code Example\n"
+                + "```java\n"
+                + "String url = \"http://localhost:8080/api\";\n"
+                + "```\n\n"
+                + "```java\n"
+                + "@NotBlank\n"
+                + "private String email;\n"
+                + "```\n\n"
+                + "### 4. Step-by-Step Code Walkthrough\n"
+                + "1. `@NotBlank` validates non-whitespace text.\n\n"
+                + "### 5. Cheat Sheet\n"
+                + "- End complete field declarations with a semicolon.";
+
+        int[] repairCalls = new int[]{0};
+        com.codementor.api.config.OpenRouterConfig mockConfig = new com.codementor.api.config.OpenRouterConfig() {
+            @Override
+            public boolean isApiKeyConfigured() {
+                return true;
+            }
+        };
+        com.codementor.api.service.AiMentorService spyService = new com.codementor.api.service.AiMentorService(
+                mockConfig, javaCodeValidationService
+        ) {
+            @Override
+            public String callOpenRouterApi(AiMentorRequest request, String model, String lang, String context) {
+                return markdown;
+            }
+
+            @Override
+            public String requestSyntaxCorrection(String model, String brokenCode, String errorMessage) {
+                repairCalls[0]++;
+                return brokenCode;
+            }
+        };
+
+        com.codementor.api.dto.AiMentorResponse response = spyService.chatWithMentor(
+                new AiMentorRequest("Explain Jakarta validation", List.of(), "Java", "Spring Boot")
+        );
+
+        org.junit.jupiter.api.Assertions.assertEquals(0, repairCalls[0],
+                "Incomplete annotated fields and URL string literals must never trigger auto-repair");
+        org.junit.jupiter.api.Assertions.assertEquals("VALID", response.getValidationStatus());
+        org.junit.jupiter.api.Assertions.assertEquals(4, response.getValidationDetails().size());
+        org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED", response.getValidationDetails().get(0).getStatus());
+        org.junit.jupiter.api.Assertions.assertEquals("NOT_CHECKED", response.getValidationDetails().get(1).getStatus());
+        org.junit.jupiter.api.Assertions.assertEquals("VALID", response.getValidationDetails().get(2).getStatus());
+        org.junit.jupiter.api.Assertions.assertEquals("VALID", response.getValidationDetails().get(3).getStatus());
+    }
 }

@@ -6,6 +6,7 @@ import com.github.javaparser.ParseResult;
 import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.Problem;
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.body.BodyDeclaration;
 import com.github.javaparser.ast.expr.Expression;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -242,12 +243,7 @@ public class JavaCodeValidationService {
     }
 
     private String stripComments(String code) {
-        if (code == null) {
-            return "";
-        }
-        String noLineComments = code.replaceAll("//.*", "");
-        String noBlockComments = noLineComments.replaceAll("/\\*[\\s\\S]*?\\*/", "");
-        return noBlockComments.trim();
+        return scanStripped(code, false).trim();
     }
 
     /**
@@ -576,17 +572,186 @@ public class JavaCodeValidationService {
             }
         }
 
+        // 6. Incomplete annotated field fragment (e.g. `@NotBlank\nprivate String email`, `@NotNull private Long id`)
+        if (!declaresTopLevelType && openBraces == 0 && closeBraces == 0) {
+            String bodyWithoutImports = stripPackageAndImportLines(body);
+            if (!bodyWithoutImports.isEmpty()
+                    && !bodyWithoutImports.contains(";")
+                    && bodyWithoutImports.startsWith("@")
+                    && isValidAnnotatedFieldWhenTerminated(code)) {
+                return true;
+            }
+        }
+
         return false;
     }
 
+    private String stripPackageAndImportLines(String body) {
+        StringBuilder sb = new StringBuilder();
+        for (String line : body.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("package ") || trimmed.startsWith("import ")) {
+                continue;
+            }
+            if (!sb.isEmpty()) {
+                sb.append('\n');
+            }
+            sb.append(line);
+        }
+        return sb.toString().trim();
+    }
+
+    private boolean isValidAnnotatedFieldWhenTerminated(String code) {
+        String stripped = stripComments(code).trim();
+        if (stripped.isEmpty() || stripped.endsWith(";")) {
+            return false;
+        }
+        try {
+            String wrapped = buildWrappedClass(stripped + ";");
+            ParseResult<CompilationUnit> result = createParser().parse(wrapped);
+            if (!result.isSuccessful() || !result.getProblems().isEmpty() || result.getResult().isEmpty()) {
+                return false;
+            }
+            CompilationUnit cu = result.getResult().get();
+            if (cu.getTypes().size() != 1) {
+                return false;
+            }
+            List<BodyDeclaration<?>> members = cu.getType(0).getMembers();
+            return members.size() == 1 && members.get(0).isFieldDeclaration();
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
     private String stripCommentsAndStrings(String code) {
+        return scanStripped(code, true);
+    }
+
+    private String scanStripped(String code, boolean stripStringContents) {
         if (code == null) {
             return "";
         }
-        String noLineComments = code.replaceAll("//.*", "");
-        String noBlockComments = noLineComments.replaceAll("/\\*[\\s\\S]*?\\*/", "");
-        String noStrings = noBlockComments.replaceAll("\"(?:\\\\.|[^\"\\\\])*\"", "\"\"");
-        return noStrings.replaceAll("'(?:\\\\.|[^'\\\\])*'", "''");
+        StringBuilder sb = new StringBuilder(code.length());
+        int len = code.length();
+        int i = 0;
+
+        while (i < len) {
+            char c = code.charAt(i);
+
+            // 1. Java text block: """ ... """
+            if (c == '"' && i + 2 < len && code.charAt(i + 1) == '"' && code.charAt(i + 2) == '"') {
+                int start = i;
+                i += 3;
+                while (i < len) {
+                    char tc = code.charAt(i);
+                    if (tc == '\\') {
+                        i += (i + 1 < len) ? 2 : 1;
+                        continue;
+                    }
+                    if (tc == '"' && i + 2 < len && code.charAt(i + 1) == '"' && code.charAt(i + 2) == '"') {
+                        i += 3;
+                        break;
+                    }
+                    i++;
+                }
+                if (stripStringContents) {
+                    sb.append("\"\"");
+                } else {
+                    sb.append(code, start, i);
+                }
+                continue;
+            }
+
+            // 2. Standard string literal: "..."
+            if (c == '"') {
+                int start = i;
+                i++;
+                while (i < len) {
+                    char sc = code.charAt(i);
+                    if (sc == '\\') {
+                        i += (i + 1 < len) ? 2 : 1;
+                        continue;
+                    }
+                    if (sc == '"') {
+                        i++;
+                        break;
+                    }
+                    if (sc == '\n' || sc == '\r') {
+                        break;
+                    }
+                    i++;
+                }
+                if (stripStringContents) {
+                    sb.append("\"\"");
+                } else {
+                    sb.append(code, start, i);
+                }
+                continue;
+            }
+
+            // 3. Character literal: '...' (closed on the same line)
+            if (c == '\'') {
+                int closeIdx = findCharLiteralEndOnLine(code, i);
+                if (closeIdx != -1) {
+                    if (stripStringContents) {
+                        sb.append("''");
+                    } else {
+                        sb.append(code, i, closeIdx);
+                    }
+                    i = closeIdx;
+                    continue;
+                }
+                sb.append(c);
+                i++;
+                continue;
+            }
+
+            // 4. Line comment: // ... (preserve newline)
+            if (c == '/' && i + 1 < len && code.charAt(i + 1) == '/') {
+                i += 2;
+                while (i < len && code.charAt(i) != '\n' && code.charAt(i) != '\r') {
+                    i++;
+                }
+                continue;
+            }
+
+            // 5. Block comment: /* ... */
+            if (c == '/' && i + 1 < len && code.charAt(i + 1) == '*') {
+                int close = code.indexOf("*/", i + 2);
+                if (close != -1) {
+                    sb.append(' ');
+                    i = close + 2;
+                    continue;
+                }
+                sb.append(code, i, len);
+                break;
+            }
+
+            sb.append(c);
+            i++;
+        }
+
+        return sb.toString();
+    }
+
+    private int findCharLiteralEndOnLine(String code, int startIdx) {
+        int len = code.length();
+        int j = startIdx + 1;
+        while (j < len) {
+            char cc = code.charAt(j);
+            if (cc == '\n' || cc == '\r') {
+                return -1;
+            }
+            if (cc == '\\') {
+                j += (j + 1 < len) ? 2 : 1;
+                continue;
+            }
+            if (cc == '\'') {
+                return j + 1;
+            }
+            j++;
+        }
+        return -1;
     }
 
     private boolean hasBalancedParens(String text) {
