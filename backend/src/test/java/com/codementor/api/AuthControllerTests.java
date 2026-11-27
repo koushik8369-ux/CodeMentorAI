@@ -12,9 +12,16 @@ import org.springframework.http.MediaType;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.web.servlet.MockMvc;
 
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Date;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -31,6 +38,9 @@ public class AuthControllerTests {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Value("${jwt.secret:CodeMentorAISecretKeyForJwtTokenGeneration2026Secure256BitsMinimum}")
+    private String jwtSecret;
 
     @BeforeEach
     void setUp() {
@@ -164,5 +174,58 @@ public class AuthControllerTests {
                         .content(objectMapper.writeValueAsString(loginPayload)))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error", is("Unauthorized")));
+    }
+
+    @Test
+    @DisplayName("GET /api/auth/me returns 200 OK for valid JWT")
+    void testGetCurrentUserWithValidJwtReturns200() throws Exception {
+        Map<String, String> registerPayload = Map.of(
+                "name", "Session User",
+                "email", "session.valid@example.com",
+                "password", "password123"
+        );
+
+        String responseJson = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(registerPayload)))
+                .andExpect(status().isCreated())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        String token = objectMapper.readTree(responseJson).get("token").asText();
+
+        mockMvc.perform(get("/api/auth/me")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.email", is("session.valid@example.com")))
+                .andExpect(jsonPath("$.name", is("Session User")))
+                .andExpect(jsonPath("$.role", is("USER")));
+    }
+
+    @Test
+    @DisplayName("GET /api/auth/me returns 401 Unauthorized when Authorization header is missing")
+    void testGetCurrentUserWithoutTokenReturns401() throws Exception {
+        mockMvc.perform(get("/api/auth/me"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    @DisplayName("GET /api/auth/me returns 401 Unauthorized for invalid or expired JWT")
+    void testGetCurrentUserWithInvalidOrExpiredJwtReturns401() throws Exception {
+        mockMvc.perform(get("/api/auth/me")
+                        .header("Authorization", "Bearer invalid.jwt.token"))
+                .andExpect(status().isUnauthorized());
+
+        String expiredToken = Jwts.builder()
+                .subject("expired@example.com")
+                .issuedAt(new Date(System.currentTimeMillis() - 120_000))
+                .expiration(new Date(System.currentTimeMillis() - 60_000))
+                .signWith(Keys.hmacShaKeyFor(jwtSecret.trim().getBytes(StandardCharsets.UTF_8)))
+                .compact();
+
+        mockMvc.perform(get("/api/auth/me")
+                        .header("Authorization", "Bearer " + expiredToken))
+                .andExpect(status().isUnauthorized());
     }
 }

@@ -102,6 +102,24 @@ export interface HealthStatus {
   version?: string;
 }
 
+export const SESSION_VERIFICATION_TIMEOUT_MS = 12000;
+
+export type SessionVerificationErrorCode =
+  | 'TIMEOUT'
+  | 'NETWORK_ERROR'
+  | 'SERVER_ERROR'
+  | 'UNEXPECTED';
+
+export class SessionVerificationError extends Error {
+  readonly code: SessionVerificationErrorCode;
+
+  constructor(code: SessionVerificationErrorCode, message: string) {
+    super(message);
+    this.name = 'SessionVerificationError';
+    this.code = code;
+  }
+}
+
 export const api = {
   async register(payload: RegisterPayload): Promise<AuthResponse> {
     const res = await fetch(`${API_BASE}/auth/register`, {
@@ -133,20 +151,71 @@ export const api = {
     return data;
   },
 
-  async getCurrentUser(): Promise<User | null> {
+  async getCurrentUser(timeoutMs: number = SESSION_VERIFICATION_TIMEOUT_MS): Promise<User | null> {
     const token = authStorage.getToken();
     if (!token) return null;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
     try {
       const res = await fetch(`${API_BASE}/auth/me`, {
-        headers: getAuthHeaders(),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
       });
-      if (!res.ok) {
-        authStorage.clearAuth();
+
+      if (res.status === 401 || res.status === 403) {
+        // Only clear credentials if no newer login/registration replaced the rejected token
+        if (authStorage.getToken() === token) {
+          authStorage.clearAuth();
+        }
         return null;
       }
-      return await res.json();
-    } catch {
-      return null;
+
+      if (!res.ok) {
+        throw new SessionVerificationError(
+          'SERVER_ERROR',
+          `Authentication service returned HTTP ${res.status}. Please try again.`
+        );
+      }
+
+      const data = await res.json().catch(() => null);
+      if (!data || typeof data !== 'object' || typeof (data as User).email !== 'string') {
+        throw new SessionVerificationError(
+          'UNEXPECTED',
+          'Authentication service returned an invalid session payload.'
+        );
+      }
+      return data as User;
+    } catch (err: unknown) {
+      if (err instanceof SessionVerificationError) {
+        throw err;
+      }
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        controller.signal.aborted
+      ) {
+        throw new SessionVerificationError(
+          'TIMEOUT',
+          'Session verification timed out. The backend server may be waking up.'
+        );
+      }
+      if (err instanceof TypeError) {
+        throw new SessionVerificationError(
+          'NETWORK_ERROR',
+          'Unable to reach the authentication server. Please check your connection and try again.'
+        );
+      }
+      throw new SessionVerificationError(
+        'UNEXPECTED',
+        'Unexpected error while verifying your session. Please try again.'
+      );
+    } finally {
+      clearTimeout(timeoutId);
     }
   },
 
